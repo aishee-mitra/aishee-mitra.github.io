@@ -21,3 +21,4 @@ Tracked topics/titles already published. The composer must NOT repeat these them
 - The Quiet Bravery of the First Commit
 - The Tyranny of \"Good Enough\"
 - The Mercy of the Messy Comment
+- The Luxury of Manual Entry
