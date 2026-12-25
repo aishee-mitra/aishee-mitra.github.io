@@ -24,3 +24,4 @@ Tracked topics/titles already published. The composer must NOT repeat these them
 - The Luxury of Manual Entry
 - The Architecture of Avoidance
 - The Truth on a Sticky Note
+- The Ritual of the Reboot
