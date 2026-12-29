@@ -73,7 +73,7 @@ COMPOSE_ERR="$(mktemp)"
 RAW="$(python3 compose_blog.py 2>"$COMPOSE_ERR")"
 COMPOSE_RC=$?
 
-if [[ $COMPOSE_RC -ne 0 ]] && [[ -z "$RAW" ]]; then
+if [[ $COMPOSE_RC -ne 0 ]]; then
   echo "ERROR: compose_blog.py failed (rc=$COMPOSE_RC)"
   cat "$COMPOSE_ERR" 2>/dev/null
   rm -f "$COMPOSE_ERR"

@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client
+import style_lint
 
 
 def load_voice() -> str:
@@ -35,43 +36,68 @@ def load_voice() -> str:
     )
 
 
+def _looks_template(body: str) -> bool:
+    """A cheap structural proxy for the series tic, used to diversify examples."""
+    if sum(style_lint.signature(body)) >= 3:
+        return True
+    if re.search(r"particular kind of", body, re.I):
+        return True
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    if paras and re.fullmatch(r"\*\*.+?\*\*", paras[-1]):
+        return True
+    return len(re.findall(r"\bthis (is|isn'?t) (not )?a\b", body, re.I)) >= 3
+
+
 def load_fewshot(count: int) -> str:
     posts_dir = HERE / "_posts"
     if not posts_dir.is_dir() or count <= 0:
         return ""
-    files = []
+    items = []
     for p in posts_dir.glob("20*.md"):
-        files.append(p)
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    files = files[:count]
-    if not files:
-        return ""
-    lines = []
-    for f in files:
-        title = ""
-        excerpt = ""
-        body = ""
         try:
-            txt = f.read_text(encoding="utf-8")
+            txt = p.read_text(encoding="utf-8")
+            title = ""
+            excerpt = ""
             m = re.search(r"^title:\s*(.*)$", txt, re.M)
             if m:
                 title = m.group(1).strip().strip('"').strip("'")
             m = re.search(r"^excerpt:\s*(.*)$", txt, re.M)
             if m:
                 excerpt = m.group(1).strip().strip('"').strip("'")
-            body_match = re.search(r"^---$\n(.*?)(?=\n^---$)", txt, re.M | re.S)
-            if body_match:
-                body = body_match.group(1)[:1200]
+            body_match = re.search(r"\A---\n.*?\n---\n?", txt, re.S)
+            body = txt[body_match.end():] if body_match else txt
+            items.append((p, title, excerpt, body))
         except Exception:
             pass
+    if not items:
+        return ""
+    items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+
+    # Newest first, then the newest structurally different posts. The default
+    # three recent posts are all the same shape, which teaches the model the
+    # template; a non-template example breaks it.
+    chosen = [items[0]]
+    for item in items[1:]:
+        if len(chosen) >= count:
+            break
+        if not _looks_template(item[3]):
+            chosen.append(item)
+    for item in items:
+        if len(chosen) >= count:
+            break
+        if item not in chosen:
+            chosen.append(item)
+
+    chosen.sort(key=lambda x: x[0].stat().st_mtime)
+    lines = []
+    for p, title, excerpt, body in chosen[:count]:
         lines.append("---")
         lines.append("POST TITLE: " + title)
         lines.append("POST EXCERPT: " + excerpt)
         lines.append("POST BODY:")
-        lines.append(body)
+        lines.append(body[:1200])
         lines.append("---")
-    result = "\n\n" + "\n\n".join(lines) + "\n\n"
-    return result
+    return "\n\n" + "\n\n".join(lines) + "\n\n"
 
 
 def load_topics() -> str:
@@ -104,14 +130,87 @@ def build_prompt(voice: str, fewshot: str, topics: str) -> str:
     )
 
 
+def _frontmatter_body(text: str) -> str:
+    m = re.match(r"\A---\n.*?\n---\n?", text, re.S)
+    return text[m.end():] if m else text
+
+
+def load_recent_bodies(limit: int = 4) -> list[str]:
+    posts_dir = HERE / "_posts"
+    if not posts_dir.is_dir():
+        return []
+    files = sorted(posts_dir.glob("20*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for f in files[:limit]:
+        try:
+            out.append(_frontmatter_body(f.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return out
+
+
+def parse_output(raw: str) -> dict:
+    def grab(label: str) -> str:
+        m = re.search(rf"^{re.escape(label)}:\s*(.*)$", raw, re.M | re.I)
+        return m.group(1).strip() if m else ""
+
+    body = ""
+    m = re.search(r"^POST BODY:\s*\n+(.*?)\s*<<<POST_END>>>", raw, re.M | re.I | re.S)
+    if m:
+        body = m.group(1).strip()
+    return {
+        "title": grab("POST TITLE"),
+        "excerpt": grab("POST EXCERPT"),
+        "body": body,
+        "tags": grab("TAGS"),
+    }
+
+
+def _revise_prompt(prompt: str, reasons: list[str]) -> str:
+    lines = [
+        "",
+        "PREVIOUS DRAFT WAS FLAGGED BY THE STYLE LINT:",
+    ]
+    lines.extend(f"- {r}" for r in reasons)
+    lines.extend([
+        "Rewrite the draft. Keep the concrete detail and the same topic.",
+        "Do not use a bold one-line closer. Do not end with a thesis statement.",
+        "Do not use 'there's a particular kind of' or 'there is a particular kind of'.",
+        "Vary the opening: start with a scene, a fact, or a small admission, not 'There is a...'.",
+        "End on the plain fact, a specific image, or a question; do not make every post end on a poetic line.",
+        "Output the same format, no extra commentary.",
+    ])
+    return prompt + "\n".join(lines)
+
+
 def main() -> None:
     voice = load_voice()
     fewshot_count = int(os.environ.get("BLOG_FEWSHOT_COUNT", "3"))
     fewshot = load_fewshot(fewshot_count)
     topics = load_topics()
     prompt = build_prompt(voice, fewshot, topics)
-    output = llm_client.run_hermes_chat(prompt, role="composer", timeout_sec=300)
-    print(output)
+    recent = load_recent_bodies(4)
+
+    raw = llm_client.run_hermes_chat(prompt, role="composer", timeout_sec=300)
+    parsed = parse_output(raw)
+    if not parsed["body"]:
+        print(raw)
+        sys.exit(1)
+
+    reasons = style_lint.lint(parsed["body"], recent)
+    if reasons:
+        raw = llm_client.run_hermes_chat(_revise_prompt(prompt, reasons), role="composer", timeout_sec=300)
+        parsed = parse_output(raw)
+        if not parsed["body"]:
+            print(raw)
+            sys.exit(1)
+        reasons = style_lint.lint(parsed["body"], recent)
+
+    if reasons:
+        print("LINT_FLAGGED: " + "; ".join(reasons), file=sys.stderr)
+        sys.exit(2)
+
+    print(raw)
 
 
 if __name__ == "__main__":
