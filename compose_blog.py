@@ -88,7 +88,10 @@ def load_fewshot(count: int) -> str:
         if item not in chosen:
             chosen.append(item)
 
-    chosen.sort(key=lambda x: x[0].stat().st_mtime)
+    # Newest first, but keep the non-template examples last so the final
+    # example shows the target shape rather than the tic.
+    chosen.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+    chosen = [x for x in chosen if _looks_template(x[3])] + [x for x in chosen if not _looks_template(x[3])]
     lines = []
     for p, title, excerpt, body in chosen[:count]:
         lines.append("---")
