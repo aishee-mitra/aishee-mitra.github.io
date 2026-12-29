@@ -169,10 +169,10 @@ def parse_output(raw: str) -> dict:
     }
 
 
-def _revise_prompt(prompt: str, reasons: list[str]) -> str:
+def _revise_prompt(prompt: str, reasons: list[str], label: str = "STYLE LINT") -> str:
     lines = [
         "",
-        "PREVIOUS DRAFT WAS FLAGGED BY THE STYLE LINT:",
+        f"PREVIOUS DRAFT WAS FLAGGED BY THE {label}:",
     ]
     lines.extend(f"- {r}" for r in reasons)
     lines.extend([
@@ -181,9 +181,86 @@ def _revise_prompt(prompt: str, reasons: list[str]) -> str:
         "Do not use 'there's a particular kind of' or 'there is a particular kind of'.",
         "Vary the opening: start with a scene, a fact, or a small admission, not 'There is a...'.",
         "End on the plain fact, a specific image, or a question; do not make every post end on a poetic line.",
+        "Do not add new facts, examples, or claims to satisfy the feedback.",
         "Output the same format, no extra commentary.",
     ])
     return prompt + "\n".join(lines)
+
+
+SLOP_PATTERNS = Path(os.environ.get(
+    "SLOP_PATTERNS",
+    "/home/aishee/.hermes/skills/communication/ai-slop-detector/references/patterns.md",
+))
+
+
+def load_slop_catalog() -> str:
+    if not SLOP_PATTERNS.is_file():
+        raise FileNotFoundError(f"120-pattern catalog not found: {SLOP_PATTERNS}")
+    return SLOP_PATTERNS.read_text(encoding="utf-8")
+
+
+def build_review_prompt(body: str, catalog: str, title: str = "") -> str:
+    return f"""You are reviewing a personal-blog draft against the full 120-pattern AI-slop catalog. Use the catalog below in full. Do not rewrite. Judge only.
+
+=== VOICE AND KEEP RULES ===
+- Zero em dashes (U+2014) in the body. Any em dash is a hard rewrite.
+- Do not use "there's a particular kind of" or "there is a particular kind of".
+- A thesis line is allowed only when the post earns it; not every post.
+- Keep sideways self-deprecation and first-person admissions of uncertainty.
+- This is a personal markdown blog. Markdown, headings, and occasional bold are allowed; do not flag platform formatting.
+- A word is a problem only when it is decorative. Do not replace a real fact with a vaguer one.
+- Do not flag quoted material, defined technical terms, or concrete personal detail.
+
+=== DECISION RULE ===
+One isolated hit is minor. Recommend rewrite only when:
+- a paragraph contains at least two catalog hits, or
+- there is a hard-rule violation (em dash, placeholder text, fabricated specifics, assistant opener, or a claim that cannot be true).
+If you recommend rewrite, list the findings that would change the reading, grouped by family. If pass, findings can be empty or only minor notes.
+
+=== CATALOG ===
+{catalog}
+
+=== DRAFT ===
+Title: {title}
+Body:
+{body}
+
+Return exactly this format, no extra commentary:
+
+FINDINGS:
+- <pattern ID> | "<exact quote>" | <why> | rewrite|minor
+...
+VERDICT: PASS or REWRITE
+"""
+
+
+def parse_review(raw: str) -> dict:
+    verdict = ""
+    findings: list[str] = []
+    in_findings = False
+    for line in raw.splitlines():
+        if re.match(r"^\s*FINDINGS:\s*$", line, re.I):
+            in_findings = True
+            continue
+        m = re.match(r"^\s*VERDICT:\s*(PASS|REWRITE)\s*$", line, re.I)
+        if m:
+            verdict = m.group(1).lower()
+            in_findings = False
+            continue
+        if in_findings:
+            m = re.match(r"^\s*-\s*(.+)$", line)
+            if m:
+                findings.append(m.group(1).strip())
+    if verdict not in ("pass", "rewrite"):
+        return {"verdict": "error", "findings": findings, "raw": raw}
+    return {"verdict": verdict, "findings": findings, "raw": raw}
+
+
+def review_slop(body: str, title: str = "") -> dict:
+    catalog = load_slop_catalog()
+    prompt = build_review_prompt(body, catalog, title)
+    raw = llm_client.run_hermes_chat(prompt, role="composer", timeout_sec=300)
+    return parse_review(raw)
 
 
 def main() -> None:
@@ -212,6 +289,31 @@ def main() -> None:
     if reasons:
         print("LINT_FLAGGED: " + "; ".join(reasons), file=sys.stderr)
         sys.exit(2)
+
+    review = review_slop(parsed["body"], parsed["title"])
+    if review["verdict"] == "error":
+        print("SLOP REVIEW PARSE ERROR", file=sys.stderr)
+        print(review["raw"][-2000:], file=sys.stderr)
+        sys.exit(2)
+    if review["verdict"] == "rewrite":
+        findings = review["findings"] or ["The 120-pattern review flagged this draft."]
+        raw = llm_client.run_hermes_chat(
+            _revise_prompt(prompt, findings, "120-PATTERN REVIEW"),
+            role="composer",
+            timeout_sec=300,
+        )
+        parsed = parse_output(raw)
+        if not parsed["body"]:
+            print(raw)
+            sys.exit(1)
+        reasons = style_lint.lint(parsed["body"], recent)
+        if reasons:
+            print("SLOP_REWRITE_STILL_LINT_FLAGGED: " + "; ".join(reasons), file=sys.stderr)
+            sys.exit(2)
+        review2 = review_slop(parsed["body"], parsed["title"])
+        if review2["verdict"] != "pass":
+            print("SLOP_REWRITE_STILL_FLAGGED: " + "; ".join(review2["findings"]), file=sys.stderr)
+            sys.exit(2)
 
     print(raw)
 
