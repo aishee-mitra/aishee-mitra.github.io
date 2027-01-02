@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -158,9 +159,13 @@ def parse_output(raw: str) -> dict:
         return m.group(1).strip() if m else ""
 
     body = ""
-    m = re.search(r"^POST BODY:\s*\n+(.*?)\s*<<<POST_END>>>", raw, re.M | re.I | re.S)
+    m = re.search(
+        r"^POST BODY:\s*\n+(.*?)(?:\n\s*<<<POST_END>>>|\n\s*TAGS:|\Z)",
+        raw,
+        re.M | re.I | re.S,
+    )
     if m:
-        body = m.group(1).strip()
+        body = re.sub(r"\n*---\s*$", "", m.group(1)).strip()
     return {
         "title": grab("POST TITLE"),
         "excerpt": grab("POST EXCERPT"),
@@ -182,6 +187,7 @@ def _revise_prompt(prompt: str, reasons: list[str], label: str = "STYLE LINT") -
         "Vary the opening: start with a scene, a fact, or a small admission, not 'There is a...'.",
         "End on the plain fact, a specific image, or a question; do not make every post end on a poetic line.",
         "Do not add new facts, examples, or claims to satisfy the feedback.",
+        "Do not invent a specific person, date, conversation, or event to satisfy the feedback; generalize or cut the claim.",
         "Output the same format, no extra commentary.",
     ])
     return prompt + "\n".join(lines)
@@ -192,6 +198,19 @@ SLOP_PATTERNS = Path(os.environ.get(
     "/home/aishee/.hermes/skills/communication/ai-slop-detector/references/patterns.md",
 ))
 
+DRAFT_MODEL = os.environ.get("BLOG_DRAFT_MODEL") or None
+DRAFT_PROVIDER = os.environ.get("BLOG_DRAFT_PROVIDER") or None
+REVIEW_MODEL = os.environ.get("BLOG_REVIEW_MODEL") or None
+REVIEW_PROVIDER = os.environ.get("BLOG_REVIEW_PROVIDER") or None
+
+MAX_FULL_CANDIDATES = int(os.environ.get("BLOG_MAX_FULL_CANDIDATES", "3"))
+MAX_SHORT_CANDIDATES = int(os.environ.get("BLOG_MAX_SHORT_CANDIDATES", "2"))
+MAX_LLM_CALLS = int(os.environ.get("BLOG_MAX_LLM_CALLS", "14"))
+TIME_BUDGET_SEC = int(os.environ.get("BLOG_TIME_BUDGET_SEC", "900"))
+
+_LLMCALLS = 0
+_DEADLINE = time.time() + TIME_BUDGET_SEC
+
 
 def load_slop_catalog() -> str:
     if not SLOP_PATTERNS.is_file():
@@ -199,7 +218,7 @@ def load_slop_catalog() -> str:
     return SLOP_PATTERNS.read_text(encoding="utf-8")
 
 
-def build_review_prompt(body: str, catalog: str, title: str = "") -> str:
+def build_review_prompt(body: str, catalog: str, title: str = "", excerpt: str = "") -> str:
     return f"""You are reviewing a personal-blog draft against the full 120-pattern AI-slop catalog. Use the catalog below in full. Do not rewrite. Judge only.
 
 === VOICE AND KEEP RULES ===
@@ -210,11 +229,14 @@ def build_review_prompt(body: str, catalog: str, title: str = "") -> str:
 - This is a personal markdown blog. Markdown, headings, and occasional bold are allowed; do not flag platform formatting.
 - A word is a problem only when it is decorative. Do not replace a real fact with a vaguer one.
 - Do not flag quoted material, defined technical terms, or concrete personal detail.
+- The excerpt is the public summary. A series tic in the excerpt counts as a series tic.
 
 === DECISION RULE ===
 One isolated hit is minor. Recommend rewrite only when:
 - a paragraph contains at least two catalog hits, or
-- there is a hard-rule violation (em dash, placeholder text, fabricated specifics, assistant opener, or a claim that cannot be true).
+- there is a hard-rule violation (em dash, placeholder text, fabricated specifics, assistant opener, or a claim that cannot be true), or
+- the draft is fully portable to another post, or
+- it contains a fabricated specific (an invented person, date, conversation, or event presented as fact).
 If you recommend rewrite, list the findings that would change the reading, grouped by family. If pass, findings can be empty or only minor notes.
 
 === CATALOG ===
@@ -222,6 +244,7 @@ If you recommend rewrite, list the findings that would change the reading, group
 
 === DRAFT ===
 Title: {title}
+Excerpt: {excerpt}
 Body:
 {body}
 
@@ -256,14 +279,152 @@ def parse_review(raw: str) -> dict:
     return {"verdict": verdict, "findings": findings, "raw": raw}
 
 
-def review_slop(body: str, title: str = "") -> dict:
+def llm_call(
+    purpose: str,
+    prompt: str,
+    model: str | None = None,
+    provider: str | None = None,
+    timeout_sec: int = 300,
+) -> str:
+    global _LLMCALLS
+    _LLMCALLS += 1
+    if _LLMCALLS > MAX_LLM_CALLS:
+        raise RuntimeError(f"LLM call budget exceeded ({MAX_LLM_CALLS})")
+    if time.time() > _DEADLINE:
+        raise RuntimeError("time budget exceeded")
+    t0 = time.time()
+    out = llm_client.run_hermes_chat(
+        prompt,
+        role="composer",
+        model=model,
+        provider=provider,
+        timeout_sec=timeout_sec,
+    )
+    dt = time.time() - t0
+    print(
+        f"LLMCALL purpose={purpose} model={model or 'default'} provider={provider or 'default'} "
+        f"out_chars={len(out)} sec={dt:.1f} call={_LLMCALLS}",
+        file=sys.stderr,
+    )
+    return out
+
+
+def compose_once(prompt: str, mode: str, constraints: list[str] | None) -> str:
+    extra = []
+    if mode == "short":
+        extra.append(
+            "FORM: short note, 150-300 words. One observation, one concrete detail, "
+            "plain close. No headings, no lists, no bold closer."
+        )
+    if constraints:
+        extra.append("PREVIOUS ATTEMPTS WERE REJECTED:\n- " + "\n- ".join(constraints))
+        extra.append(
+            "Choose a different structural approach: different opening, different ending, "
+            "no retrospective turn, no bold closer. Do not reuse the rejected structure."
+        )
+    if extra:
+        prompt = prompt + "\n\n" + "\n\n".join(extra)
+    return llm_call("compose-" + mode, prompt, model=DRAFT_MODEL, provider=DRAFT_PROVIDER)
+
+
+def revise_once(
+    prompt: str,
+    reasons: list[str],
+    label: str,
+    mode: str,
+    constraints: list[str] | None,
+) -> str:
+    full = _revise_prompt(prompt, reasons, label)
+    extra = []
+    if mode == "short":
+        extra.append(
+            "FORM: short note, 150-300 words. One observation, one concrete detail, "
+            "plain close. No headings, no lists, no bold closer."
+        )
+    if constraints:
+        extra.append("PREVIOUS ATTEMPTS WERE REJECTED:\n- " + "\n- ".join(constraints))
+    if extra:
+        full += "\n\n" + "\n\n".join(extra)
+    return llm_call("revise-" + label, full, model=DRAFT_MODEL, provider=DRAFT_PROVIDER)
+
+
+def review_slop(body: str, title: str = "", excerpt: str = "") -> dict:
     catalog = load_slop_catalog()
-    prompt = build_review_prompt(body, catalog, title)
-    raw = llm_client.run_hermes_chat(prompt, role="composer", timeout_sec=300)
+    prompt = build_review_prompt(body, catalog, title, excerpt)
+    raw = llm_call(
+        "review",
+        prompt,
+        model=REVIEW_MODEL,
+        provider=REVIEW_PROVIDER,
+        timeout_sec=300,
+    )
     return parse_review(raw)
 
 
+def try_candidate(
+    prompt: str,
+    recent: list[str],
+    mode: str,
+    constraints: list[str] | None,
+    label: str,
+) -> tuple[dict | None, str, str]:
+    try:
+        raw = compose_once(prompt, mode, constraints)
+    except RuntimeError as e:
+        return None, "", f"{label}: compose failed ({e})"
+    parsed = parse_output(raw)
+    if not parsed["body"]:
+        return None, "", f"{label}: empty body"
+
+    reasons = style_lint.lint(parsed["body"], recent)
+    if reasons:
+        try:
+            raw = revise_once(prompt, reasons, "STYLE LINT", mode, constraints)
+        except RuntimeError as e:
+            return None, "", f"{label}: lint revise failed ({e})"
+        parsed = parse_output(raw)
+        if not parsed["body"]:
+            return None, "", f"{label}: empty body after lint revise"
+        reasons = style_lint.lint(parsed["body"], recent)
+        if reasons:
+            return None, "", f"{label}: LINT {'; '.join(reasons)}"
+
+    try:
+        review = review_slop(parsed["body"], parsed["title"], parsed["excerpt"])
+    except RuntimeError as e:
+        return None, "", f"{label}: review failed ({e})"
+    if review["verdict"] == "error":
+        return None, "", f"{label}: review parse error"
+    if review["verdict"] == "pass":
+        return parsed, raw, ""
+
+    findings = review["findings"] or ["The 120-pattern review flagged this draft."]
+    try:
+        raw = revise_once(prompt, findings, "120-PATTERN REVIEW", mode, constraints)
+    except RuntimeError as e:
+        return None, "", f"{label}: review revise failed ({e})"
+    parsed = parse_output(raw)
+    if not parsed["body"]:
+        return None, "", f"{label}: empty body after review revise"
+    reasons = style_lint.lint(parsed["body"], recent)
+    if reasons:
+        return None, "", f"{label}: LINT after review revise {'; '.join(reasons)}"
+    try:
+        review2 = review_slop(parsed["body"], parsed["title"], parsed["excerpt"])
+    except RuntimeError as e:
+        return None, "", f"{label}: re-review failed ({e})"
+    if review2["verdict"] != "pass":
+        return None, "", f"{label}: review after rewrite {'; '.join(review2['findings'])}"
+    return parsed, raw, ""
+
+
+def budget_exhausted() -> bool:
+    return time.time() > _DEADLINE or _LLMCALLS >= MAX_LLM_CALLS
+
+
 def main() -> None:
+    global _DEADLINE
+    _DEADLINE = time.time() + TIME_BUDGET_SEC
     voice = load_voice()
     fewshot_count = int(os.environ.get("BLOG_FEWSHOT_COUNT", "3"))
     fewshot = load_fewshot(fewshot_count)
@@ -271,51 +432,54 @@ def main() -> None:
     prompt = build_prompt(voice, fewshot, topics)
     recent = load_recent_bodies(4)
 
-    raw = llm_client.run_hermes_chat(prompt, role="composer", timeout_sec=300)
-    parsed = parse_output(raw)
-    if not parsed["body"]:
-        print(raw)
-        sys.exit(1)
+    started = time.time()
+    full_constraints: list[str] = []
+    short_constraints: list[str] = []
+    draft_raw = ""
+    draft_label = ""
+    last_reason = ""
 
-    reasons = style_lint.lint(parsed["body"], recent)
-    if reasons:
-        raw = llm_client.run_hermes_chat(_revise_prompt(prompt, reasons), role="composer", timeout_sec=300)
-        parsed = parse_output(raw)
-        if not parsed["body"]:
-            print(raw)
-            sys.exit(1)
-        reasons = style_lint.lint(parsed["body"], recent)
+    stopped = False
+    for i in range(MAX_FULL_CANDIDATES):
+        label = f"full-{i+1}"
+        constraints = full_constraints if i > 0 else None
+        parsed, raw, reason = try_candidate(prompt, recent, "essay", constraints, label)
+        if parsed:
+            draft_raw = raw
+            draft_label = label
+            break
+        last_reason = reason
+        print(f"CANDIDATE {label} REJECTED: {reason}", file=sys.stderr)
+        full_constraints.append(f"{label}: {reason}"[:400])
+        if budget_exhausted():
+            stopped = True
+            print("BUDGET_EXHAUSTED", file=sys.stderr)
+            break
 
-    if reasons:
-        print("LINT_FLAGGED: " + "; ".join(reasons), file=sys.stderr)
+    if not draft_raw and not stopped:
+        for i in range(MAX_SHORT_CANDIDATES):
+            label = f"short-{i+1}"
+            constraints = short_constraints if i > 0 else None
+            parsed, raw, reason = try_candidate(prompt, recent, "short", constraints, label)
+            if parsed:
+                draft_raw = raw
+                draft_label = label
+                break
+            last_reason = reason
+            print(f"CANDIDATE {label} REJECTED: {reason}", file=sys.stderr)
+            short_constraints.append(f"{label}: {reason}"[:400])
+
+    if not draft_raw:
+        print("NO_CANDIDATE_PASSED", file=sys.stderr)
+        print(f"LAST_REASON: {last_reason}", file=sys.stderr)
+        print(f"CALLS: {_LLMCALLS} SECONDS: {time.time() - started:.1f}", file=sys.stderr)
         sys.exit(2)
 
-    review = review_slop(parsed["body"], parsed["title"])
-    if review["verdict"] == "error":
-        print("SLOP REVIEW PARSE ERROR", file=sys.stderr)
-        print(review["raw"][-2000:], file=sys.stderr)
-        sys.exit(2)
-    if review["verdict"] == "rewrite":
-        findings = review["findings"] or ["The 120-pattern review flagged this draft."]
-        raw = llm_client.run_hermes_chat(
-            _revise_prompt(prompt, findings, "120-PATTERN REVIEW"),
-            role="composer",
-            timeout_sec=300,
-        )
-        parsed = parse_output(raw)
-        if not parsed["body"]:
-            print(raw)
-            sys.exit(1)
-        reasons = style_lint.lint(parsed["body"], recent)
-        if reasons:
-            print("SLOP_REWRITE_STILL_LINT_FLAGGED: " + "; ".join(reasons), file=sys.stderr)
-            sys.exit(2)
-        review2 = review_slop(parsed["body"], parsed["title"])
-        if review2["verdict"] != "pass":
-            print("SLOP_REWRITE_STILL_FLAGGED: " + "; ".join(review2["findings"]), file=sys.stderr)
-            sys.exit(2)
-
-    print(raw)
+    print(
+        f"PUBLISHING {draft_label} calls={_LLMCALLS} seconds={time.time() - started:.1f}",
+        file=sys.stderr,
+    )
+    print(draft_raw)
 
 
 if __name__ == "__main__":

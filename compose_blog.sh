@@ -31,6 +31,8 @@ trap 'notify_failure $?' EXIT
 # Load local config (BLOG_MODEL, BLOG_PROVIDER, BLOG_FEWSHOT_COUNT, etc.)
 [ -f .env ] && set -a && . ./.env && set +a
 
+DRY_RUN="${BLOG_DRY_RUN:-0}"
+
 POSTS_DIR="_posts"
 mkdir -p "$POSTS_DIR"
 
@@ -46,7 +48,9 @@ else
   last_post=""
 fi
 
-if [[ -n "$last_post" ]]; then
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "DRY RUN: skipping cadence guard"
+elif [[ -n "$last_post" ]]; then
   last_mtime=$(stat -c %Y "$last_post" 2>/dev/null || stat -f %m "$last_post" 2>/dev/null || echo 0)
   days_since=$(( (NOW - last_mtime) / 86400 ))
   hours_since=$(( (NOW - last_mtime) / 3600 ))
@@ -69,17 +73,13 @@ fi
 # Compose via compose_blog.py, which resolves model/provider from llm_client.
 # BLOG_MODEL / BLOG_PROVIDER remain as legacy aliases for backwards compatibility.
 echo "COMPOSE: composing post (llm resolution: llm_client role=composer)"
-COMPOSE_ERR="$(mktemp)"
-RAW="$(python3 compose_blog.py 2>"$COMPOSE_ERR")"
-COMPOSE_RC=$?
+COMPOSE_RC=0
+RAW="$(python3 compose_blog.py)" || COMPOSE_RC=$?
 
 if [[ $COMPOSE_RC -ne 0 ]]; then
   echo "ERROR: compose_blog.py failed (rc=$COMPOSE_RC)"
-  cat "$COMPOSE_ERR" 2>/dev/null
-  rm -f "$COMPOSE_ERR"
   fail "compose_blog.py failed (rc=${COMPOSE_RC})"
 fi
-rm -f "$COMPOSE_ERR"
 
 if [[ -z "$RAW" ]]; then
   echo "ERROR: compose_blog.py returned empty response"
@@ -124,6 +124,15 @@ DATE=$(date +%Y-%m-%d)
 SLUG=$(echo "$TITLE" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | tr -s '-' | sed 's/^-//; s/-$//')
 FILENAME="${DATE}-${SLUG}.md"
 
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "DRY RUN: would write ${POSTS_DIR}/${FILENAME}"
+  echo "DRY RUN title: ${TITLE}"
+  echo "DRY RUN excerpt: ${EXCERPT}"
+  echo "DRY RUN body_chars: ${#BODY}"
+  echo "DRY RUN tags: ${TAGS}"
+  exit 0
+fi
+
 # Escape only for YAML; keep TITLE/EXCERPT raw for logs, ledger and notification.
 TITLE_YAML="$(yaml_quote "$TITLE")"
 EXCERPT_YAML="$(yaml_quote "$EXCERPT")"
@@ -165,8 +174,8 @@ git push -u origin main 2>&1 | tail -3
 echo "PUBLISHED: ${FILENAME}"
 
 # Notify via ntfy (mirrors the blog cron's post-publish announcement).
-# The ntfy wrapper is sourced directly so it works both as a cron script
-# (no_agent mode) and when invoked by hand.
-if [[ -x /home/aishee/.hermes/scripts/ntfy-publish.sh ]]; then
+# Off by default: a normal week is quiet. Set BLOG_NOTIFY_PUBLISH=1 if you want
+# a per-post ping.
+if [[ "${BLOG_NOTIFY_PUBLISH:-0}" == "1" && -x /home/aishee/.hermes/scripts/ntfy-publish.sh ]]; then
   /home/aishee/.hermes/scripts/ntfy-publish.sh "Blog post published" "${TITLE} - ${PUB_URL:-https://aishee-mitra.github.io/${SLUG}/}" "" 2>/dev/null || true
 fi
